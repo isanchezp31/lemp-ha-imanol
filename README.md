@@ -218,3 +218,60 @@ Para levantar de nuevo toda la infraestructura correctamente:
 2. **Fallo de sincronización SST en el tercer nodo Galera (`WSREP: gcs connect failed: Operation timed out`):** al levantarse `serverdatos3Imanol` inmediatamente después de `serverdatos2Imanol`, la sincronización SST mediante `rsync` entre los dos primeros nodos aún estaba en curso y el tercer nodo agotó el tiempo de espera. **Solución:** se incluyó explícitamente el paquete `rsync` en `provision/db_node.sh`, se añadió una breve espera (`sleep 5`) en los nodos secundarios antes de iniciar `mariadb` y se verificó la unión completa de los tres nodos (`wsrep_cluster_size = 3`).
 3. **Saltos de línea CRLF de Windows en `.env` y scripts Bash:** al editar ficheros en Windows, los retornos de carro `\r` provocaban errores de sintaxis al importar variables en Bash. **Solución:** se incorporó `sed -i 's/\r$//' /vagrant/.env` al inicio de todos los scripts de aprovisionamiento.
 4. **Redirección errónea de WordPress detrás del balanceador inverso:** sin la cabecera `Host` original, WordPress redirigía al puerto interno `80` en lugar de `localhost:8080`. **Solución:** se configuró `proxy_set_header Host $http_host;` y `proxy_set_header X-Forwarded-Host $http_host;` en `balanceadorImanol`, junto con la asignación de `$_SERVER['HTTP_HOST']` en `wp-config.php`.
+
+
+## Alta disponibilidad en la capa de balanceo (Keepalived + VRRP)
+
+Para eliminar el punto único de fallo en la capa 1 se ha incorporado un segundo balanceador frontal (`balanceador2Imanol`, `192.168.56.15`) con la misma configuración de proxy inverso Nginx y se ha instalado **Keepalived** en ambos nodos para gestionar la **IP flotante `192.168.56.100/24`** sobre la red interna (`eth1`).
+
+### Funcionamiento de Keepalived y protocolo VRRP
+
+**Keepalived** implementa el protocolo **VRRP** (*Virtual Router Redundancy Protocol*, RFC 5798), que permite agrupar varios equipos bajo un mismo identificador de router virtual (`virtual_router_id 51`) para compartir una dirección IP virtual (VIP):
+
+- **Nodo `MASTER` (`balanceadorImanol`, prioridad `100`):** posee inicialmente la IP flotante `192.168.56.100` y envía anuncios multicast VRRP cada segundo (`advert_int 1`) al resto de miembros del grupo. Además, ejecuta el script de comprobación `chk_nginx` (`/usr/bin/pgrep nginx`) cada 2 segundos para verificar que el servicio web sigue activo.
+- **Nodo `BACKUP` (`balanceador2Imanol`, prioridad `90`):** permanece a la escucha de los anuncios VRRP del nodo principal. Si deja de recibirlos (por apagado de la máquina virtual o caída de Nginx), asume automáticamente el rol `MASTER` y asigna `192.168.56.100/24` a su interfaz `eth1` mediante paquetes ARP gratuitos (*Gratuitous ARP*), manteniendo el servicio operativo sin intervención manual. Cuando el nodo principal vuelve a estar disponible con prioridad `100`, recupera la titularidad de la IP flotante (*preemption*).
+
+### Configuración aplicada (`/etc/keepalived/keepalived.conf`)
+
+El mismo script `provision/balancer.sh` despliega ambos balanceadores recibiendo su rol (`MASTER`/`BACKUP`) y prioridad (`100`/`90`) como parámetros desde el `Vagrantfile`:
+
+```conf
+vrrp_script chk_nginx {
+    script "/usr/bin/pgrep nginx"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_IMANOL {
+    state MASTER          # BACKUP en balanceador2Imanol
+    interface eth1
+    virtual_router_id 51
+    priority 100          # 90 en balanceador2Imanol
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass ImanolHA26
+    }
+
+    virtual_ipaddress {
+        192.168.56.100/24
+    }
+
+    track_script {
+        chk_nginx
+    }
+}
+```
+
+### Comprobaciones realizadas
+
+1. **Estado inicial (`MASTER` activo):** al consultar `ip -4 a show eth1` en ambos balanceadores, `192.168.56.100/24` figura únicamente en `balanceadorImanol`. Desde `serverNFSImanol`, las peticiones `curl -I http://192.168.56.100` alternan las respuestas entre `serverweb1Imanol` y `serverweb2Imanol`.
+
+![IP flotante asignada inicialmente al balanceador MASTER](img/7_keepalived_master.png)
+
+2. **Conmutación ante fallo (*Failover*):** al apagar el nodo principal mediante `vagrant halt balanceadorImanol`, `balanceador2Imanol` adquiere automáticamente la IP `192.168.56.100/24` en `eth1` y las peticiones desde `serverNFSImanol` hacia la IP flotante continúan respondiendo con normalidad.
+
+![Conmutación de la IP flotante al balanceador BACKUP tras apagar el MASTER](img/8_keepalived_failover.png)
+
+3. **Recuperación del nodo principal:** al arrancar de nuevo `balanceadorImanol` (`vagrant up balanceadorImanol`), al disponer de prioridad `100` frente a `90`, recupera la IP flotante `192.168.56.100/24` y `balanceador2Imanol` vuelve a estado `BACKUP`.
