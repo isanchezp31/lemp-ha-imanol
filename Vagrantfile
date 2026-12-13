@@ -79,15 +79,26 @@ Vagrant.configure("2") do |config|
     vm.vm.provision "shell", path: "provision/webserver.sh"
   end
 
-  # 8. BALANCEADOR FRONTAL (Expuesto a anfitrión en puerto 8080)
-  config.vm.define "balanceadorImanol" do |vm|
-    vm.vm.hostname = "balanceadorImanol"
-    vm.vm.network "private_network", ip: "192.168.56.10", virtualbox__intnet: "red_interna_imanol"
-    vm.vm.network "forwarded_port", guest: 80, host: 8080
-    vm.vm.provider "virtualbox" do |vb|
-      vb.memory = "512"
+  # 8. Capa 1: Balanceador frontal 1 (Nginx + Keepalived MASTER)
+  config.vm.define "balanceadorImanol" do |lb1|
+    lb1.vm.hostname = "balanceadorImanol"
+    lb1.vm.network "private_network", ip: "192.168.56.10", virtualbox__intnet: "red_interna_imanol"
+    lb1.vm.network "forwarded_port", guest: 80, host: 8080, auto_correct: true
+    lb1.vm.provider "virtualbox" do |vb|
+      vb.memory = 512
       vb.cpus = 1
     end
-    vm.vm.provision "shell", path: "provision/balancer.sh"
+    lb1.vm.provision "shell", path: "provision/balancer.sh", args: ["MASTER", "100"]
+  end
+
+  # 9. Capa 1: Balanceador frontal 2 (Nginx + Keepalived BACKUP)
+  config.vm.define "balanceador2Imanol" do |lb2|
+    lb2.vm.hostname = "balanceador2Imanol"
+    lb2.vm.network "private_network", ip: "192.168.56.15", virtualbox__intnet: "red_interna_imanol"
+    lb2.vm.provider "virtualbox" do |vb|
+      vb.memory = 512
+      vb.cpus = 1
+    end
+    lb2.vm.provision "shell", path: "provision/balancer.sh", args: ["BACKUP", "90"]
   end
 end
